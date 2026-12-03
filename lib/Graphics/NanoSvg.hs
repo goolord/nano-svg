@@ -43,7 +43,6 @@ module Graphics.NanoSvg
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad (join)
 import Data.Bits (shiftR, xor)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -83,33 +82,64 @@ parseSvg src = do
       { documentViewBox = box
       , documentSize = (fromMaybe (boxW box) (side "width"), fromMaybe (boxH box) (side "height"))
       , documentShapes = smallArrayFromList shapes
-      , documentKey = fromIntegral (BS.foldl' (\h w -> (h `xor` fromIntegral w) * 0x100000001b3) (0xcbf29ce484222325 :: Word64) src)
-      , documentMonochrome = null [() | Shape _ _ s <- shapes, Just (PaintColor _) <- [styleFill s, styleStroke s]]
+      , documentKey = hashBytes src
+      , documentMonochrome = all isMonochrome shapes
       }
+
+-- | 64-bit FNV-1a hash of the source bytes.
+hashBytes :: ByteString -> Int
+hashBytes = fromIntegral . BS.foldl' step 0xcbf29ce484222325
+  where
+    step :: Word64 -> Word8 -> Word64
+    step h w = (h `xor` fromIntegral w) * 0x100000001b3
+
+isMonochrome :: Shape -> Bool
+isMonochrome (Shape _ _ s) = not (isLiteral (styleFill s) || isLiteral (styleStroke s))
+  where
+    isLiteral (Just (PaintColor _)) = True
+    isLiteral _ = False
 
 -- | Prepend the shapes an element draws. @open@ holds the @use@ targets
 -- being expanded, to cut reference cycles and bound nesting.
 collect :: Map ByteString Element -> Set ByteString -> Matrix -> Style -> Element -> [Shape] -> [Shape]
 collect ids open outer inherited el rest
-  | keyword "display" == Just "none" || keyword "visibility" `elem` [Just "hidden", Just "collapse"] = rest
+  | isHidden = rest
   | otherwise = case tag el of
-      t | t `elem` ["svg", "g", "a"] -> foldr into rest (kids el)
-      "switch" -> foldr (\kid next -> case into kid [] of [] -> next; drawn -> drawn <> rest) rest (kids el)
+      "svg" -> foldr into rest (kids el)
+      "g" -> foldr into rest (kids el)
+      "a" -> foldr into rest (kids el)
+      "switch" -> firstDrawn (kids el)
       "use" -> case attr "href" el >>= BS.stripPrefix "#" . BC.strip of
-        Just key | Set.size open < maxUseDepth, Set.notMember key open, Just target <- Map.lookup key ids -> do
-          let draw = collect ids (Set.insert key open) (transform `multiply` translate (num el "x") (num el "y")) style
-          if tag target `elem` ["symbol", "svg"] then foldr draw rest (kids target) else draw target rest
+        Just key
+          | Set.size open < maxUseDepth
+          , Set.notMember key open
+          , Just target <- Map.lookup key ids ->
+              let draw = collect ids (Set.insert key open) (transform `multiply` translate (num "x") (num "y")) style
+               in case tag target of
+                    "symbol" -> foldr draw rest (kids target)
+                    "svg" -> foldr draw rest (kids target)
+                    _ -> draw target rest
         _ -> rest
       _ | null (geometry el) -> rest
         | otherwise -> Shape (geometry el) transform style : rest
   where
-    props = attrs el <> declarations (value "style" el)
+    props = attrs el <> declarations (fromMaybe "" (attr "style" el))
     latest = reverse props
     keyword k = lower . BC.strip <$> lookup k latest
+    isHidden =
+      keyword "display" == Just "none"
+        || keyword "visibility" == Just "hidden"
+        || keyword "visibility" == Just "collapse"
+    num k = fromMaybe 0 (attr k el >>= parseLength)
     transform = maybe outer (multiply outer . parseTransform) (attr "transform" el)
     own = foldl' property inherited {styleOpacity = 1} props
     style = own {styleOpacity = styleOpacity inherited * styleOpacity own}
     into = collect ids open transform style
+    firstDrawn = \case
+      [] -> rest
+      kid : more -> case into kid [] of
+        [] -> firstDrawn more
+        drawn -> drawn <> rest
 
 -- | How many @use@ elements may nest, counting through their targets; one
 -- nested deeper draws nothing. Firefox's @svg.use-element.recursive-clone-limit@
@@ -118,34 +148,34 @@ maxUseDepth :: Int
 maxUseDepth = 8
 
 -- | The segments of a basic shape or path, in its own coordinates.
-segments :: Element -> [Segment]
-segments el = case tag el of
-  "path" -> parsePath (value "d" el)
-  "rect" -> rect (num el "x") (num el "y") (num el "width") (num el "height") (len el "rx") (len el "ry")
-  "circle" -> ellipse (num el "cx") (num el "cy") (num el "r") (num el "r")
-  "ellipse" -> ellipse (num el "cx") (num el "cy") (num el "rx") (num el "ry")
-  "line" -> [MoveTo (Point (num el "x1") (num el "y1")), LineTo (Point (num el "x2") (num el "y2"))]
+segments :: ByteString -> [(ByteString, ByteString)] -> [Segment]
+segments name as = case name of
+  "path" -> parsePath (val "d")
+  "rect" -> rect (num "x") (num "y") (num "width") (num "height") (len "rx") (len "ry")
+  "circle" -> ellipse (num "cx") (num "cy") (num "r") (num "r")
+  "ellipse" -> ellipse (num "cx") (num "cy") (num "rx") (num "ry")
+  "line" -> [MoveTo (Point (num "x1") (num "y1")), LineTo (Point (num "x2") (num "y2"))]
   "polyline" -> poly []
   "polygon" -> poly [ClosePath]
   _ -> []
   where
-    poly close = case parsePoints (value "points" el) of
+    val k = fromMaybe "" (lookup k as)
+    len k = lookup k as >>= parseLength
+    num k = fromMaybe 0 (len k)
+    poly close = case parsePoints (val "points") of
       [] -> []
       p : ps -> MoveTo p : map LineTo ps <> close
-
-value :: ByteString -> Element -> ByteString
-value k = fromMaybe "" . attr k
-
-len :: Element -> ByteString -> Maybe Float
-len el k = attr k el >>= parseLength
-
-num :: Element -> ByteString -> Float
-num el = fromMaybe 0 . len el
 
 rect :: Float -> Float -> Float -> Float -> Maybe Float -> Maybe Float -> [Segment]
 rect x y w h mrx mry
   | w <= 0 || h <= 0 = []
-  | rx <= 0 || ry <= 0 = [MoveTo (Point x y), LineTo (Point (x + w) y), LineTo (Point (x + w) (y + h)), LineTo (Point x (y + h)), ClosePath]
+  | rx <= 0 || ry <= 0 =
+      [ MoveTo (Point x y)
+      , LineTo (Point (x + w) y)
+      , LineTo (Point (x + w) (y + h))
+      , LineTo (Point x (y + h))
+      , ClosePath
+      ]
   | otherwise =
       [ MoveTo (Point (x + rx) y)
       , LineTo (Point (x + w - rx) y)
@@ -167,7 +197,12 @@ rect x y w h mrx mry
 ellipse :: Float -> Float -> Float -> Float -> [Segment]
 ellipse cx cy rx ry
   | rx <= 0 || ry <= 0 = []
-  | otherwise = [MoveTo (Point (cx + rx) cy), arc (Point (cx - rx) cy), arc (Point (cx + rx) cy), ClosePath]
+  | otherwise =
+      [ MoveTo (Point (cx + rx) cy)
+      , arc (Point (cx - rx) cy)
+      , arc (Point (cx + rx) cy)
+      , ClosePath
+      ]
   where
     arc = ArcTo rx ry 0 False True
 
@@ -181,9 +216,20 @@ property s (k, v) = fromMaybe s case k of
   "opacity" -> (\o -> s {styleOpacity = o}) <$> parseOpacity v
   "fill-opacity" -> (\o -> s {styleFillOpacity = o}) <$> parseOpacity v
   "stroke-opacity" -> (\o -> s {styleStrokeOpacity = o}) <$> parseOpacity v
-  "stroke-linecap" -> (\c -> s {styleCap = c}) <$> lookup kw [("butt", CapButt), ("round", CapRound), ("square", CapSquare)]
-  "stroke-linejoin" -> (\j -> s {styleJoin = j}) <$> lookup kw [("miter", JoinMiter), ("round", JoinRound), ("bevel", JoinBevel)]
-  "fill-rule" -> (\r -> s {styleFillRule = r}) <$> lookup kw [("nonzero", NonZero), ("evenodd", EvenOdd)]
+  "stroke-linecap" -> case kw of
+    "butt" -> Just s {styleCap = CapButt}
+    "round" -> Just s {styleCap = CapRound}
+    "square" -> Just s {styleCap = CapSquare}
+    _ -> Nothing
+  "stroke-linejoin" -> case kw of
+    "miter" -> Just s {styleJoin = JoinMiter}
+    "round" -> Just s {styleJoin = JoinRound}
+    "bevel" -> Just s {styleJoin = JoinBevel}
+    _ -> Nothing
+  "fill-rule" -> case kw of
+    "nonzero" -> Just s {styleFillRule = NonZero}
+    "evenodd" -> Just s {styleFillRule = EvenOdd}
+    _ -> Nothing
   _ -> Nothing
   where
     kw = lower (BC.strip v)
@@ -191,7 +237,11 @@ property s (k, v) = fromMaybe s case k of
 -- | Split a @style@ attribute into declarations. Not a CSS parser.
 declarations :: ByteString -> [(ByteString, ByteString)]
 declarations s =
-  [(lower (BC.strip k), BC.strip (BS.drop 1 v)) | d <- BC.split ';' s, let (k, v) = BC.break (== ':') d, not (BS.null v)]
+  [ (lower (BC.strip k), BC.strip (BS.drop 1 v))
+  | d <- BC.split ';' s
+  , let (k, v) = BC.break (== ':') d
+  , not (BS.null v)
+  ]
 
 lower :: ByteString -> ByteString
 lower = BC.map toLower
@@ -228,19 +278,33 @@ shape (Shape segs m s) =
     <> (if m == identity then mempty else attribute "transform" (matrix m))
     <> foldMap (attribute "fill" . paint) (styleFill s)
     <> foldMap (attribute "fill-opacity" . number) (changed styleFillOpacity)
-    <> foldMap (attribute "fill-rule" . \case NonZero -> "nonzero"; EvenOdd -> "evenodd") (changed styleFillRule)
-    <> foldMap (attribute "stroke" . paint) (join (changed styleStroke))
+    <> foldMap (attribute "fill-rule" . fillRule) (changed styleFillRule)
+    <> strokeAttr (styleStroke s)
     <> foldMap (attribute "stroke-opacity" . number) (changed styleStrokeOpacity)
     <> foldMap (attribute "stroke-width" . number) (changed styleStrokeWidth)
-    <> foldMap (attribute "stroke-linecap" . \case CapButt -> "butt"; CapRound -> "round"; CapSquare -> "square") (changed styleCap)
-    <> foldMap (attribute "stroke-linejoin" . \case JoinMiter -> "miter"; JoinRound -> "round"; JoinBevel -> "bevel") (changed styleJoin)
+    <> foldMap (attribute "stroke-linecap" . lineCap) (changed styleCap)
+    <> foldMap (attribute "stroke-linejoin" . lineJoin) (changed styleJoin)
     <> foldMap (attribute "stroke-miterlimit" . number) (changed styleMiterLimit)
     <> foldMap (attribute "opacity" . number) (changed styleOpacity)
     <> "/>"
   where
     changed :: Eq a => (Style -> a) -> Maybe a
     changed field = if field s == field defaultStyle then Nothing else Just (field s)
+    strokeAttr = \case
+      Just p | p /= PaintNone -> attribute "stroke" (paint p)
+      _ -> mempty
     matrix (Matrix a b c d e f) = "matrix(" <> spaced (map number [a, b, c, d, e, f]) <> ")"
+    fillRule = \case
+      NonZero -> "nonzero"
+      EvenOdd -> "evenodd"
+    lineCap = \case
+      CapButt -> "butt"
+      CapRound -> "round"
+      CapSquare -> "square"
+    lineJoin = \case
+      JoinMiter -> "miter"
+      JoinRound -> "round"
+      JoinBevel -> "bevel"
 
 segment :: Segment -> B.Builder
 segment = \case
@@ -259,9 +323,17 @@ paint :: Paint -> B.Builder
 paint = \case
   PaintNone -> "none"
   PaintCurrent -> "currentColor"
-  PaintColor (RGBA c) -> "#" <> foldMap (B.word8HexFixed . channel) (if channel 0 == 255 then [24, 16, 8] else [24, 16, 8, 0])
+  PaintColor (RGBA c) ->
+    "#"
+      <> B.word8HexFixed r
+      <> B.word8HexFixed g
+      <> B.word8HexFixed b
+      <> if a == 255 then mempty else B.word8HexFixed a
     where
-      channel k = fromIntegral (c `shiftR` k) :: Word8
+      r = fromIntegral (c `shiftR` 24)
+      g = fromIntegral (c `shiftR` 16)
+      b = fromIntegral (c `shiftR` 8)
+      a = fromIntegral c
 
 -- | The shortest digits that read back as the same 'Float', and an integer
 -- without a trailing @.0@.
@@ -284,7 +356,12 @@ spaced = mconcat . intersperse " "
 
 -- | 'geometry' is parsed on first draw and shared by every @use@ of the
 -- element.
-data Element = Element {tag :: ByteString, attrs :: [(ByteString, ByteString)], geometry :: SmallArray Segment, kids :: [Element]}
+data Element = Element
+  { tag :: ByteString
+  , attrs :: [(ByteString, ByteString)]
+  , geometry :: SmallArray Segment
+  , kids :: [Element]
+  }
 
 attr :: ByteString -> Element -> Maybe ByteString
 attr k = lookup k . attrs
@@ -298,17 +375,33 @@ descendants el = go el []
 nodes :: X.Node -> [Element]
 nodes n = [element c | c <- X.children n, not (BS.isPrefixOf "<?" (X.outer c))]
   where
-    element c = el
-      where
-        el = Element (local (X.name c)) [(local k, entities v) | X.Attribute k v <- X.attributes c] (smallArrayFromList (segments el)) (nodes c)
+    element c =
+      let name = local (X.name c)
+          as = [(local k, entities v) | X.Attribute k v <- X.attributes c]
+       in Element
+            { tag = name
+            , attrs = as
+            , geometry = smallArrayFromList (segments name as)
+            , kids = nodes c
+            }
     local s = maybe s (\i -> BS.drop (i + 1) s) (BC.elemIndexEnd ':' s)
 
--- | Remove a DOCTYPE, including an internal subset, which hexml rejects.
+-- | Replace a DOCTYPE, including its internal subset, with spaces so hexml
+-- accepts the document while keeping byte offsets intact.
 withoutDoctype :: ByteString -> ByteString
-withoutDoctype s = before <> BC.drop 1 (BC.dropWhile (/= '>') decl)
-  where
-    (before, doctype) = BS.breakSubstring "<!DOCTYPE" s
-    decl = if BC.elem '[' (BC.takeWhile (/= '>') doctype) then BC.dropWhile (/= ']') doctype else doctype
+withoutDoctype bytes = case BS.breakSubstring "<!DOCTYPE" bytes of
+  (_, rest) | BS.null rest -> bytes
+  (before, rest) -> before <> BS.replicate end 0x20 <> BS.drop end rest
+    where
+      end = close (0 :: Int) 0
+      -- The subset in brackets may itself contain a '>'.
+      close !depth !k
+        | k >= BS.length rest = k
+        | otherwise = case BS.index rest k of
+            0x5B -> close (depth + 1) (k + 1) -- '['
+            0x5D -> close (depth - 1) (k + 1) -- ']'
+            0x3E | depth <= 0 -> k + 1 -- '>'
+            _ -> close depth (k + 1)
 
 -- | Decode the predefined entities and character references; leave anything
 -- else as written. Linear in the length of the value.
@@ -324,11 +417,17 @@ entities v
         -- next one instead of running on to a distant semicolon.
         (ref, rest) | Just rest' <- BC.stripPrefix ";" rest, Just c <- entity ref -> B.charUtf8 c <> go rest'
         _ -> B.char7 '&' <> go (BS.drop 1 b)
-    entity ref = case BC.uncons ref of
-      Just ('#', n) -> case BC.uncons n of
-        Just (x, h) | toLower x == 'x' -> scalar F.anyAsciiHexInt h
-        _ -> scalar F.anyAsciiDecimalInt n
-      _ -> lookup ref [("amp", '&'), ("lt", '<'), ("gt", '>'), ("quot", '"'), ("apos", '\'')]
+    entity ref = case ref of
+      "amp" -> Just '&'
+      "lt" -> Just '<'
+      "gt" -> Just '>'
+      "quot" -> Just '"'
+      "apos" -> Just '\''
+      _ -> case BC.uncons ref of
+        Just ('#', n) -> case BC.uncons n of
+          Just (x, h) | toLower x == 'x' -> scalar F.anyAsciiHexInt h
+          _ -> scalar F.anyAsciiDecimalInt n
+        _ -> Nothing
     -- The digit parsers fail on overflow rather than wrap around.
     scalar digits ds = case F.runParser (digits <* F.eof) ds of
       F.OK c _ | c > 0, c <= 0x10FFFF, c < 0xD800 || c > 0xDFFF -> Just (chr c)

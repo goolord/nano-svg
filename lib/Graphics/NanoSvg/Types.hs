@@ -36,6 +36,7 @@ module Graphics.NanoSvg.Types
   )
 where
 
+import Data.Bits (shiftL, (.|.))
 import Data.Primitive.SmallArray (SmallArray)
 import Data.Word (Word32, Word8)
 import Text.Printf (printf)
@@ -48,8 +49,16 @@ instance Show RGBA where
   show (RGBA w) = printf "#%08x" w
 
 -- | Pack red, green, blue and alpha; alpha 255 is opaque.
+{-# INLINE rgba #-}
 rgba :: Word8 -> Word8 -> Word8 -> Word8 -> RGBA
-rgba r g b a = RGBA (foldl' (\acc c -> acc * 256 + fromIntegral c) 0 [r, g, b, a])
+rgba r g b a =
+  RGBA $
+    (w32 r `shiftL` 24)
+      .|. (w32 g `shiftL` 16)
+      .|. (w32 b `shiftL` 8)
+      .|. w32 a
+  where
+    w32 = fromIntegral :: Word8 -> Word32
 
 -- | Opaque black, the initial value of @fill@.
 black :: RGBA
@@ -59,11 +68,23 @@ data Point = Point !Float !Float
   deriving stock (Eq, Show)
 
 -- | A @viewBox@.
-data Box = Box {boxX, boxY, boxW, boxH :: !Float}
+data Box = Box
+  { boxX :: !Float
+  , boxY :: !Float
+  , boxW :: !Float
+  , boxH :: !Float
+  }
   deriving stock (Eq, Show)
 
 -- | @matrix(a b c d e f)@, mapping @(x, y)@ to @(a*x + c*y + e, b*x + d*y + f)@.
-data Matrix = Matrix {matrixA, matrixB, matrixC, matrixD, matrixE, matrixF :: !Float}
+data Matrix = Matrix
+  { matrixA :: !Float
+  , matrixB :: !Float
+  , matrixC :: !Float
+  , matrixD :: !Float
+  , matrixE :: !Float
+  , matrixF :: !Float
+  }
   deriving stock (Eq, Show)
 
 identity :: Matrix
@@ -72,7 +93,13 @@ identity = Matrix 1 0 0 1 0 0
 -- | @multiply outer inner@ applies @inner@ first.
 multiply :: Matrix -> Matrix -> Matrix
 multiply (Matrix a b c d e f) (Matrix a' b' c' d' e' f') =
-  Matrix (a * a' + c * b') (b * a' + d * b') (a * c' + c * d') (b * c' + d * d') (a * e' + c * f' + e) (b * e' + d * f' + f)
+  Matrix
+    (a * a' + c * b')
+    (b * a' + d * b')
+    (a * c' + c * d')
+    (b * c' + d * d')
+    (a * e' + c * f' + e)
+    (b * e' + d * f' + f)
 
 transformPoint :: Matrix -> Point -> Point
 transformPoint (Matrix a b c d e f) (Point x y) = Point (a * x + c * y + e) (b * x + d * y + f)
@@ -84,7 +111,7 @@ averageScale (Matrix a b c d _ _) = sqrt (abs (a * d - b * c))
 
 -- | @translate(x, y)@.
 translate :: Float -> Float -> Matrix
-translate = Matrix 1 0 0 1
+translate x y = Matrix 1 0 0 1 x y
 
 -- | A path command in absolute, shape-local coordinates. A renderer still
 -- tracks the current point and subpath start.
@@ -134,7 +161,19 @@ data Style = Style
 -- | Unset fill, no stroke, width 1, butt caps, miter joins, miter limit 4,
 -- nonzero fill rule and full opacity.
 defaultStyle :: Style
-defaultStyle = Style Nothing (Just PaintNone) 1 CapButt JoinMiter 4 NonZero 1 1 1
+defaultStyle =
+  Style
+    { styleFill = Nothing
+    , styleStroke = Just PaintNone
+    , styleStrokeWidth = 1
+    , styleCap = CapButt
+    , styleJoin = JoinMiter
+    , styleMiterLimit = 4
+    , styleFillRule = NonZero
+    , styleOpacity = 1
+    , styleFillOpacity = 1
+    , styleStrokeOpacity = 1
+    }
 
 data Shape = Shape
   { shapeSegments :: !(SmallArray Segment)

@@ -307,7 +307,7 @@ xml =
         sizeOf "<?xml version='1.0'?><!--hi--><svg width='3'/>" @?= (3, 24)
         sizeOf "<!DOCTYPE svg PUBLIC \"x\" \"y\"><svg width='3'/>" @?= (3, 24)
         sizeOf "<!DOCTYPE svg [<!ENTITY x \"y\">]><svg width='3'/>" @?= (3, 24)
-        sizeOf "ï»¿<svg width='3'/>" @?= (3, 24)
+        sizeOf "\xEF\xBB\xBF<svg width='3'/>" @?= (3, 24)
     , testCase "entities in attribute values" do
         styleFill (shapeStyle (oneShape "<svg><path fill='&#x72;&#101;&#X64;' d='M0 0L1 1'/></svg>"))
           @?= Just (PaintColor (rgba 255 0 0 255))
